@@ -2,10 +2,11 @@
 
 from collections import deque
 from contextlib import AbstractContextManager
-import fcntl
 import json
 import os
 import socket
+import subprocess
+import sys
 from threading import Condition, Thread
 from time import monotonic
 from urllib.parse import urlsplit
@@ -16,7 +17,9 @@ KEY_HOLD = 0.034
 MAX_KEY_AGE = 0.075
 
 
-def start_browser(command):
+def start_linux_browser(command):
+    import fcntl
+
     client, child = socket.socketpair()
     try:
         # Chrome reads commands from fd 3 and writes responses to fd 4.
@@ -53,7 +56,15 @@ class ChromeInput(AbstractContextManager):
         self.failure = None
         self.next_id = 0
         self.buffer = bytearray()
-        self.channel, self.pid = start_browser([*command, "--remote-debugging-pipe"])
+        command = [*command, "--remote-debugging-pipe"]
+        self.process = None
+        if sys.platform == "win32":
+            from windows_pipe import start_browser
+
+            self.channel, self.process = start_browser(command)
+            self.pid = self.process.pid
+        else:
+            self.channel, self.pid = start_linux_browser(command)
         self.reader = Thread(target=self._read, name="chrome-replies", daemon=True)
         self.writer = Thread(target=self._dispatch, name="chrome-input", daemon=True)
         try:
@@ -214,9 +225,17 @@ class ChromeInput(AbstractContextManager):
             self.channel.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        self.channel.close()
         if self.reader.is_alive():
             self.reader.join(timeout=0.25)
+        if self.writer.is_alive():
+            self.writer.join(timeout=0.25)
+        self.channel.close()
+        if self.process is not None:
+            try:
+                self.process.wait(timeout=0.8)
+            except subprocess.TimeoutExpired:
+                pass
+            return
         deadline = monotonic() + 0.8
         while True:
             try:

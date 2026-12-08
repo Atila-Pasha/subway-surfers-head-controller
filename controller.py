@@ -1,8 +1,9 @@
-"""Control Subway Surfers with webcam head turns and nods on Linux."""
+"""Control Subway Surfers with webcam head turns and nods."""
 
 import argparse
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -17,10 +18,14 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from camera_exposure import camera_exposure
 from head_turn import DEFAULT_NOD_DEGREES, DEFAULT_TURN_DEGREES, HeadTurnDetector, player_pose
 from chrome_input import ChromeInput, MAX_KEY_AGE
-from x11_windows import WINDOW_CLASS, X11Windows
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    from win32_windows import Win32Windows as GameWindows
+else:
+    from camera_exposure import camera_exposure
+    from x11_windows import WINDOW_CLASS, X11Windows as GameWindows
 
 PROJECT = Path(__file__).resolve().parent
 GAME_URL = "https://poki.com/en/g/subway-surfers"
@@ -56,30 +61,65 @@ class LatestCamera:
         self.stopping.set()
         self.thread.join(timeout=1)
 
+    def _open_camera(self):
+        backends = (cv2.CAP_DSHOW, cv2.CAP_MSMF) if WINDOWS else (cv2.CAP_V4L2,)
+        for backend in backends:
+            cap = None
+            keep = False
+            try:
+                cap = cv2.VideoCapture(self.args.camera, backend)
+                if not cap.isOpened():
+                    continue
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.args.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.args.height)
+                cap.set(cv2.CAP_PROP_FPS, self.args.fps)
+                if not WINDOWS:
+                    # One V4L2 buffer stalls the camera while OpenCV dequeues it.
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+                    keep = True
+                    return cap, None
+
+                ok, frame = cap.read()
+                if ok:
+                    keep = True
+                    return cap, (monotonic(), frame)
+            except cv2.error:
+                if not WINDOWS:
+                    raise
+            finally:
+                if cap is not None and not keep:
+                    cap.release()
+
+        if WINDOWS:
+            raise RuntimeError(
+                f"Cannot open camera {self.args.camera}. Enable camera access for desktop apps "
+                "and close any other app using it."
+            )
+        raise RuntimeError(f"Cannot open /dev/video{self.args.camera}. Check access or close another camera app.")
+
     def _read(self):
-        cap = cv2.VideoCapture(self.args.camera, cv2.CAP_V4L2)
+        cap = None
         try:
-            if not cap.isOpened():
-                raise RuntimeError(f"Cannot open /dev/video{self.args.camera}. Check access or close another camera app.")
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.args.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.args.height)
-            cap.set(cv2.CAP_PROP_FPS, self.args.fps)
-            # One buffer stalls this camera while OpenCV dequeues it.
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+            cap, first = self._open_camera()
             self.format = (
                 int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
                 int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
                 cap.get(cv2.CAP_PROP_FPS),
             )
 
-            with camera_exposure(self.args.camera, self.args.exposure_ms) as exposure:
+            exposure_context = nullcontext() if WINDOWS else camera_exposure(self.args.camera, self.args.exposure_ms)
+            with exposure_context as exposure:
                 self.exposure = exposure
                 sequence = 0
                 while not self.stopping.is_set():
-                    ok, frame = cap.read()
-                    timestamp = monotonic()
-                    if not ok:
-                        raise RuntimeError("The camera stopped delivering frames.")
+                    if first is None:
+                        ok, frame = cap.read()
+                        timestamp = monotonic()
+                        if not ok:
+                            raise RuntimeError("The camera stopped delivering frames.")
+                    else:
+                        timestamp, frame = first
+                        first = None
                     sequence += 1
                     with self.condition:
                         # Keep only the newest frame if inference falls behind.
@@ -90,17 +130,19 @@ class LatestCamera:
                 self.error = exc
                 self.condition.notify()
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
 
     def next(self, after):
+        timeout = 8 if WINDOWS and not after else 3
         with self.condition:
             ready = self.condition.wait_for(
-                lambda: self.error or (self.latest and self.latest[0] > after), timeout=3
+                lambda: self.error or (self.latest and self.latest[0] > after), timeout=timeout
             )
             if self.error:
                 raise RuntimeError(str(self.error))
             if not ready:
-                raise RuntimeError("No frame from the camera for three seconds.")
+                raise RuntimeError(f"No frame from the camera for {timeout} seconds.")
             return self.latest
 
 
@@ -125,16 +167,33 @@ def browser_proxy_args():
     return options
 
 
+def find_browser():
+    names = ("chrome.exe", "chromium.exe", "brave.exe") if WINDOWS else (
+        "google-chrome", "chromium", "chromium-browser", "brave-browser",
+    )
+    for name in names:
+        if path := shutil.which(name):
+            return path
+    if WINDOWS:
+        locations = ("Google/Chrome/Application/chrome.exe", "Chromium/Application/chrome.exe",
+                     "BraveSoftware/Brave-Browser/Application/brave.exe")
+        for directory in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+            if base := os.environ.get(directory):
+                for location in locations:
+                    path = Path(base) / location
+                    if path.is_file():
+                        return str(path)
+    return None
+
+
 def open_game(browser, windows):
+    browser = browser or find_browser()
     if browser is None:
-        candidates = ("google-chrome", "chromium", "chromium-browser", "brave-browser")
-        browser = next((path for name in candidates if (path := shutil.which(name))), None)
-    if browser is None:
-        raise RuntimeError("Install Chrome/Chromium or use --browser /path/to/chrome.")
+        raise RuntimeError("Install Chrome/Chromium or use --browser with the path to its executable.")
+    platform_args = [] if WINDOWS else ["--ozone-platform=x11", f"--class={WINDOW_CLASS.decode()}"]
     command = [
         browser,
-        "--ozone-platform=x11",
-        f"--class={WINDOW_CLASS.decode()}",
+        *platform_args,
         f"--user-data-dir={PROJECT / '.browser-profile'}",
         "--lang=en-US",
         "--no-first-run",
@@ -142,7 +201,10 @@ def open_game(browser, windows):
         *browser_proxy_args(),
         f"--app={GAME_URL}",
     ]
-    return ChromeInput(command, GAME_URL, windows)
+    game = ChromeInput(command, GAME_URL, windows)
+    if WINDOWS:
+        windows.browser_pid = game.pid
+    return game
 
 
 def summarize(values):
@@ -169,21 +231,14 @@ def open_face_landmarker(model):
 def run(args):
     model = PROJECT / "models" / "face_landmarker.task"
     if not model.is_file():
-        raise RuntimeError("Face model is missing. Run ./setup.sh first.")
+        setup = "setup.cmd" if WINDOWS else "./setup.sh"
+        raise RuntimeError(f"Face model is missing. Run {setup} first.")
 
     cv2.setNumThreads(1)
 
     with ExitStack() as stack:
-        windows = None if args.diagnose else stack.enter_context(X11Windows())
+        windows = None if args.diagnose else stack.enter_context(GameWindows())
         keyboard = None
-        preview = None
-        if not args.no_preview:
-            try:
-                from face_preview import PreviewProcess
-            except ImportError as exc:
-                raise RuntimeError("The avatar needs Tkinter and Pillow. Use --no-preview to run without it.") from exc
-            preview = PreviewProcess(args.diagnose)
-            stack.callback(preview.close)
         landmarker = stack.enter_context(open_face_landmarker(model))
         camera = stack.enter_context(LatestCamera(args))
         sequence, captured, frame = camera.next(0)
@@ -198,6 +253,15 @@ def run(args):
             print("Click the game to start. Look straight, then turn left/right or lift/lower your chin.", flush=True)
         else:
             print("Camera diagnostics. Look straight, then turn or nod. No keys will be sent.", flush=True)
+
+        preview = None
+        if not args.no_preview:
+            try:
+                from face_preview import PreviewProcess
+            except ImportError as exc:
+                raise RuntimeError("The avatar needs Tkinter and Pillow. Use --no-preview to run without it.") from exc
+            preview = PreviewProcess(args.diagnose, keyboard.pid if WINDOWS and keyboard else None)
+            stack.callback(preview.close)
 
         started = last_report = monotonic()
         first_sequence = sequence
@@ -261,13 +325,13 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--camera", type=int, default=0, help="V4L2 camera index (default: 0)")
+    parser.add_argument("--camera", type=int, default=0, help="Camera index (default: 0)")
     parser.add_argument("--width", type=int, default=640, help="Requested camera width (default: 640)")
     parser.add_argument("--height", type=int, default=480, help="Requested camera height (default: 480)")
     parser.add_argument("--fps", type=int, default=60, help="Requested camera rate (default: 60)")
     parser.add_argument(
         "--exposure-ms", type=float, default=10,
-        help="Manual exposure in milliseconds when supported (default: 10, 0 leaves camera settings alone)",
+        help="Linux camera exposure in milliseconds (default: 10, 0 leaves it unchanged)",
     )
     parser.add_argument(
         "--turn-degrees", type=float, default=DEFAULT_TURN_DEGREES,

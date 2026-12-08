@@ -11,7 +11,12 @@ import tkinter as tk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 from avatar import Avatar
-from x11_windows import X11Windows
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    import msvcrt
+    from win32_windows import Win32Windows
+else:
+    from x11_windows import X11Windows
 
 SIZE, RADIUS, MARGIN = 216, 20, 14
 PANEL, BORDER, MUTED, ACCENT = (15, 23, 36), (48, 65, 81), (166, 185, 204), (112, 246, 207)
@@ -23,14 +28,21 @@ PACKET = struct.Struct("=fffBB")
 
 
 class PreviewProcess:
-    def __init__(self, diagnostic: bool):
+    def __init__(self, diagnostic: bool, browser_pid: int | None = None):
         command = [sys.executable, str(Path(__file__).resolve())]
         if diagnostic:
             command.append("--diagnostic")
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0, start_new_session=True)
+        if browser_pid is not None:
+            command.extend(("--browser-pid", str(browser_pid)))
+        options = (
+            {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS}
+            if WINDOWS else {"start_new_session": True}
+        )
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0, **options)
         self.pipe = self.process.stdin
         os.set_blocking(self.pipe.fileno(), False)
         self.available = True
+        self.unwritten = b""
 
     def close(self) -> None:
         self.pipe.close()
@@ -51,10 +63,13 @@ class PreviewProcess:
         angles = (pose.yaw, pose.pitch, pose.roll) if detected and pose is not None else (0.0, 0.0, 0.0)
         state = 0 if not detected else 2 if ready else 1
         command = DIRECTIONS.index(direction) if detected else 0
+        packet = self.unwritten or PACKET.pack(*angles, state, command)
         try:
-            os.write(self.pipe.fileno(), PACKET.pack(*angles, state, command))
+            written = os.write(self.pipe.fileno(), packet)
+            if written or self.unwritten:
+                self.unwritten = packet[written:]
         except BlockingIOError:
-            pass  # The game never waits for the overlay to consume a pose.
+            pass  # Drop full packets when the overlay falls behind.
         except BrokenPipeError:
             self.available = False
 
@@ -100,21 +115,24 @@ class TileArtwork:
 
 
 class PreviewWindow:
-    def __init__(self, x11, diagnostic: bool):
-        self.x11 = x11
+    def __init__(self, windows, diagnostic: bool):
+        self.windows = windows
         self.diagnostic = diagnostic
         self.root = tk.Tk(className="SubwayHeadAvatar")
         self.root.withdraw()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-type", "tooltip")
+        if WINDOWS:
+            self.root.attributes("-disabled", True)
+        else:
+            self.root.attributes("-type", "tooltip")
         self.root.configure(bg="#0f1724")
         self.label = tk.Label(self.root, borderwidth=0, highlightthickness=0, takefocus=False)
         self.label.pack()
         self.root.geometry(f"{SIZE}x{SIZE}")
         self.root.update_idletasks()
         self.window = self.root.winfo_id()
-        self.x11.make_click_through(self.window)
+        self.windows.make_click_through(self.window)
         self.artwork = TileArtwork()
         self.image = None
         self.showing = False
@@ -125,15 +143,17 @@ class PreviewWindow:
         if self.diagnostic:
             position = (self.root.winfo_screenwidth() - SIZE - MARGIN, 44)
         else:
-            game = self.x11.focused_window()
-            bounds = self.x11.bounds(game) if game else None
+            game = self.windows.focused_window()
+            bounds = self.windows.bounds(game) if game else None
             if bounds is None:
                 if self.showing:
                     self.root.withdraw()
                     self.showing = False
                 return
             x, y, width, _ = bounds
-            position = (max(0, x + width - SIZE - MARGIN), max(0, y + MARGIN))
+            position = (x + width - SIZE - MARGIN, y + MARGIN)
+            if not WINDOWS:
+                position = tuple(max(0, coordinate) for coordinate in position)
 
         yaw, pitch, roll, status, command = packet
         angles = tuple(round(angle * 2) / 2 for angle in (yaw, pitch, roll))
@@ -143,21 +163,29 @@ class PreviewWindow:
             self.image = ImageTk.PhotoImage(self.artwork.draw(*state), master=self.root)
             self.label.configure(image=self.image)
             self.drawn = state
-        if position != self.position:
+        if position != self.position and not WINDOWS:
             self.root.geometry(f"{SIZE}x{SIZE}+{position[0]}+{position[1]}")
-            self.position = position
         if not self.showing:
             self.root.deiconify()
             self.root.update_idletasks()
-            # Tk adds a separate window around the toplevel the first time it maps.
-            parent, root = self.x11.parent(self.window)
-            if parent and parent != root:
-                self.x11.make_click_through(parent)
+            # Tk may create an outer window when the toplevel first maps.
+            if WINDOWS:
+                self.windows.make_click_through(self.window)
+            else:
+                parent, root = self.windows.parent(self.window)
+                if parent and parent != root:
+                    self.windows.make_click_through(parent)
             self.showing = True
+        if position != self.position:
+            if WINDOWS:
+                self.windows.move_avatar(self.window, *position)
+            self.position = position
 
 
 def run_window(window: PreviewWindow) -> None:
     fd = sys.stdin.fileno()
+    if WINDOWS:
+        msvcrt.setmode(fd, os.O_BINARY)
     os.set_blocking(fd, False)
     pending = bytearray()
 
@@ -192,11 +220,16 @@ def run_window(window: PreviewWindow) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--browser-pid", type=int)
     args = parser.parse_args()
     try:
-        os.nice(5)  # Keep CPU contention from the overlay below the controller.
-        with X11Windows() as x11:
-            run_window(PreviewWindow(x11, args.diagnostic))
+        if WINDOWS:
+            windows = Win32Windows(args.browser_pid)
+        else:
+            os.nice(5)  # Keep CPU contention from the overlay below the controller.
+            windows = X11Windows()
+        with windows:
+            run_window(PreviewWindow(windows, args.diagnostic))
     except (OSError, RuntimeError, tk.TclError) as exc:
         print(f"Avatar preview: {exc}", file=sys.stderr)
         return 1
