@@ -1,0 +1,4 @@
+.venv/
+.browser-profile/
+__pycache__/
+models/face_landmarker.task
