@@ -15,10 +15,8 @@ from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import cv2
-import mediapipe as mp
-import numpy as np
 
-from face_tracking import PlayerTracker
+from face_detection import open_face_detector
 from head_turn import DEFAULT_NOD_DEGREES, DEFAULT_TURN_DEGREES, HeadTurnDetector
 from chrome_input import ChromeInput, MAX_KEY_AGE, MEMORY_CHECK_INTERVAL
 WINDOWS = sys.platform == "win32"
@@ -31,7 +29,6 @@ else:
 PROJECT = Path(__file__).resolve().parent
 GAME_URL = "https://poki.com/en/g/subway-surfers"
 MAX_FRAME_AGE = MAX_KEY_AGE
-LOW_LIGHT_LUT = np.rint((np.arange(256, dtype=np.float32) / 255) ** 0.65 * 255).astype(np.uint8)
 INFERENCE_DUTY_LIMIT = 0.82
 
 
@@ -41,39 +38,14 @@ class InferenceBudget:
     def __init__(self, now):
         self.available = MAX_FRAME_AGE
         self.updated = now
-        self.estimated_cost = 0.0
 
-    def can_process(self, now, captured):
+    def can_process(self, now):
         self.available = min(MAX_FRAME_AGE, self.available + (now - self.updated) * INFERENCE_DUTY_LIMIT)
         self.updated = now
-        # If the machine is very slow, still sample fresh frames to detect recovery.
-        age_limit = MAX_FRAME_AGE - min(self.estimated_cost, MAX_FRAME_AGE * 0.8)
-        return self.available >= 0 and now - captured <= age_limit
+        return self.available >= 0
 
     def charge(self, duration):
         self.available -= duration
-        self.estimated_cost += (duration - self.estimated_cost) * 0.15
-
-
-def prepare_face_image(frame, contrast):
-    if contrast is None:
-        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-    # Sample the center so a bright background has less influence on exposure correction.
-    height, width = frame.shape[:2]
-    sample = frame[height // 4:height - height // 4:16, width // 4:width - width // 4:16]
-    low, middle, high = np.percentile(cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY), (10, 50, 90))
-    strength = min(0.65, max(0.0, (85 - middle) / 85, (65 - (high - low)) / 100))
-    if not strength:
-        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-    ycc = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-    lightness = ycc[:, :, 0]
-    if high < 55:
-        lightness = cv2.LUT(lightness, LOW_LIGHT_LUT)
-    boosted = contrast.apply(lightness)
-    ycc[:, :, 0] = cv2.addWeighted(lightness, 1 - strength, boosted, strength, 0)
-    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
 
 
 class LatestCamera:
@@ -248,20 +220,6 @@ def summarize(values):
     return f"{median(values):.1f}/{p95:.1f} ms"
 
 
-def open_face_landmarker(model):
-    tasks = mp.tasks.vision
-    options = tasks.FaceLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_path=str(model)),
-        running_mode=tasks.RunningMode.VIDEO,
-        num_faces=2,
-        min_face_detection_confidence=0.50,
-        min_face_presence_confidence=0.50,
-        min_tracking_confidence=0.50,
-        output_facial_transformation_matrixes=True,
-    )
-    return tasks.FaceLandmarker.create_from_options(options)
-
-
 def run(args):
     model = PROJECT / "models" / "face_landmarker.task"
     if not model.is_file():
@@ -273,13 +231,11 @@ def run(args):
     with ExitStack() as stack:
         windows = None if args.diagnose else stack.enter_context(GameWindows())
         keyboard = None
-        landmarker = stack.enter_context(open_face_landmarker(model))
+        face_detector = stack.enter_context(open_face_detector(model, args.mirrored_camera, not args.no_color_filter))
         camera = stack.enter_context(LatestCamera(args))
         sequence, captured, frame = camera.next(0)
         width, height, fps = camera.format
         detector = HeadTurnDetector(args.turn_degrees, args.nod_degrees, args.down_degrees)
-        tracker = PlayerTracker(args.mirrored_camera)
-        contrast = None if args.no_color_filter else cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
         exposure = f", {camera.exposure:g} ms exposure" if camera.exposure is not None else ""
         print(f"Camera: {width}x{height}, {fps:g} fps reported by the driver{exposure}.", flush=True)
@@ -303,31 +259,30 @@ def run(args):
         budget = InferenceBudget(started)
         next_memory_check = started
         first_sequence = sequence
-        frames = dropped = paced = late = faces = recognized = sent = 0
+        frames = dropped = paced = unchanged = late = faces = recognized = sent = 0
         calibrated = False
         frame_latencies, key_latencies = deque(maxlen=300), deque(maxlen=300)
 
         while True:
             processing_started = monotonic()
-            has_budget = budget.can_process(processing_started, captured)
+            has_budget = budget.can_process(processing_started)
             # Drop a frame if setup or scheduling already made it too old to act on.
             if processing_started - captured > MAX_FRAME_AGE:
                 dropped += 1
-                detector.update(None, captured)
             elif not has_budget:
                 dropped += 1
                 paced += 1
+            elif not detector.needs_center and face_detector.unchanged(frame, captured):
+                dropped += 1
+                unchanged += 1
             else:
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=prepare_face_image(frame, contrast))
-                result = landmarker.detect_for_video(image, int(captured * 1000))
+                pose = face_detector.update(frame, captured)
                 frames += 1
-                pose = tracker.update(frame, result, captured)
-                del image, result
                 processed = monotonic()
                 budget.charge(processed - processing_started)
-                if processed - captured > MAX_FRAME_AGE:
-                    late += 1
-                    pose = None
+                # A late result can still preserve pose continuity and release a held direction.
+                fresh_for_input = processed - captured <= MAX_KEY_AGE
+                late += not fresh_for_input
                 faces += pose is not None
                 command = detector.update(pose, captured)
                 if not calibrated and detector.center is not None:
@@ -335,7 +290,7 @@ def run(args):
                     calibrated = True
                 if command:
                     recognized += 1
-                    if keyboard and keyboard.tap(command, captured):
+                    if keyboard and fresh_for_input and keyboard.tap(command, captured):
                         sent += 1
                         key_latencies.append((monotonic() - captured) * 1000)
                     if args.diagnose:
@@ -343,7 +298,8 @@ def run(args):
                         print(f"{command} (yaw {angle.yaw:+.1f}°, pitch {angle.pitch:+.1f}°)", flush=True)
                 frame_latencies.append((monotonic() - captured) * 1000)
                 if preview:
-                    preview.update(detector.pose, pose is not None, not detector.needs_center, detector.direction)
+                    ready = not detector.needs_center
+                    preview.update(detector.pose, pose is not None or ready, ready, detector.direction)
 
             now = monotonic()
             finished = args.seconds is not None and now - started >= args.seconds
@@ -352,8 +308,8 @@ def run(args):
                 print(
                     f"{(sequence - first_sequence + 1) / (now - started):.1f} capture fps | "
                     f"{frames / (now - started):.1f} processed fps | "
-                    f"{dropped} dropped ({paced} paced), {late} late | player in {faces}/{frames} frames | "
-                    f"{delivery} | read→result p50/p95 {summarize(frame_latencies)} | "
+                    f"{dropped} dropped ({paced} paced, {unchanged} unchanged), {late} late | "
+                    f"player in {faces}/{frames} frames | {delivery} | read→result p50/p95 {summarize(frame_latencies)} | "
                     f"read→browser queue p50/p95 {summarize(key_latencies)}",
                     flush=True,
                 )

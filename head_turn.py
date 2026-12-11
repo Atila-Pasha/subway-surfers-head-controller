@@ -8,6 +8,7 @@ from statistics import median
 DEFAULT_TURN_DEGREES = 13.0
 DEFAULT_NOD_DEGREES = 11.0
 DOWN_THRESHOLD_RATIO = 8.5 / DEFAULT_NOD_DEGREES
+TRACKING_LOSS_SECONDS = 0.50
 HORIZONTAL = ("Left", "Right")
 VERTICAL = ("Down", "Up")
 
@@ -132,7 +133,7 @@ class HeadTurnDetector:
 
     def update(self, pose: HeadPose | None, now: float) -> str | None:
         elapsed = now - self.previous[0] if self.previous else float("inf")
-        if elapsed > 0.20:
+        if elapsed > TRACKING_LOSS_SECONDS:
             self.calibration.clear()
             self.filtered = None
             self.direction = None

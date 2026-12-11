@@ -74,7 +74,9 @@ The controller runs MediaPipe face tracking locally and processes the newest ava
 
 The reported latency covers the time between OpenCV returning a frame and either pose recognition or queueing a key for Chrome. Camera exposure and game rendering are outside that measurement.
 
-When face detection starts using most of the available time, the controller skips some camera frames to leave processing time for the game. It also skips frames unlikely to finish before their input deadline. `--stats` includes these skips in the `paced` count. After ten minutes, the controller can ask its dedicated Chrome window to release reclaimable memory once the game has been out of focus for at least five seconds. The game page stays open at its current state.
+MediaPipe tracks the locked player in single-face video mode between full-frame searches. The controller checks that the tracked face matches the player and searches for up to two faces whenever tracking is uncertain. When a face disappears, it can retry with a border around the camera image to help recover a face near the edge.
+
+`--stats` counts frames skipped to leave processing time for the game as `paced` and frames with very little motion as `unchanged`. Late results still update head tracking, while only fresh results can send game input. After ten minutes, the controller can ask its dedicated Chrome window to release reclaimable memory once the game has been out of focus for at least five seconds. The game page stays open at its current state.
 
 The game opens in a dedicated local browser profile. Close an earlier controller and game window before restarting. Use `--browser` with the path to a browser executable to select a custom installation. The game window uses the shell's HTTPS proxy when configured without credentials.
 

@@ -29,6 +29,9 @@ def normalized(values):
 class Face:
     landmarks: list
     matrix: np.ndarray
+    image_width: int
+    image_height: int
+    border: tuple[int, int]
     x: float
     y: float
     width: float
@@ -43,15 +46,23 @@ class Face:
         return (self.width * self.height) ** 0.5
 
 
-def visible_faces(result, width, height):
+def pixel_points(landmarks, indices, width, height, border):
+    pad_x, pad_y = border
+    return np.array([
+        (landmarks[i].x * (width + 2 * pad_x) - pad_x, landmarks[i].y * (height + 2 * pad_y) - pad_y)
+        for i in indices
+    ], dtype=np.float32)
+
+
+def visible_faces(result, width, height, border=(0, 0)):
     for landmarks, matrix in zip(result.face_landmarks, result.facial_transformation_matrixes):
-        points = np.array([(landmarks[i].x * width, landmarks[i].y * height) for i in FACE_EXTENTS])
+        points = pixel_points(landmarks, FACE_EXTENTS, width, height, border)
         if not np.isfinite(points).all():
             continue
         x, y = points.min(axis=0)
         face_width, face_height = points.max(axis=0) - (x, y)
         if min(face_width, face_height) >= 36:
-            yield Face(landmarks, matrix, x, y, face_width, face_height)
+            yield Face(landmarks, matrix, width, height, border, x, y, face_width, face_height)
 
 
 class PlayerTracker:
@@ -68,10 +79,8 @@ class PlayerTracker:
 
     def _describe(self, frame, face):
         height, width = frame.shape[:2]
-        points = np.array(
-            [(face.landmarks[i].x * width, face.landmarks[i].y * height)
-             for i in (33, 133, 362, 263, 61, 291)],
-            dtype=np.float32,
+        points = pixel_points(
+            face.landmarks, (33, 133, 362, 263, 61, 291), face.image_width, face.image_height, face.border,
         )
         if not np.isfinite(points).all():
             return None
@@ -140,12 +149,12 @@ class PlayerTracker:
         scale = face.size / last_size
         return hypot(x - last_x, y - last_y) / last_size + abs(log2(scale))
 
-    def update(self, frame, result, timestamp):
+    def update(self, frame, result, timestamp, *, border=(0, 0), continuity_only=False):
         """Return a pose only when its face matches the player enrolled at startup."""
         height, width = frame.shape[:2]
-        faces = visible_faces(result, width, height)
+        faces = visible_faces(result, width, height, border)
         if self.reference is None:
-            return self._enroll(frame, faces, timestamp)
+            return None if continuity_only else self._enroll(frame, faces, timestamp)
 
         matches = []
         for face in faces:
@@ -166,6 +175,8 @@ class PlayerTracker:
                 timestamp - self.last_seen <= CONTINUATION_WINDOW and distance < 0.40
                 and likeness >= MIN_REFERENCE_SIMILARITY and recent_match >= RECENT_MATCH
             )
+            if continuity_only and not continuing:
+                continue
             if known_view >= REFERENCE_MATCH or continuing:
                 score = max(known_view, recent_match if continuing else 0.0) - min(distance, 1) * 0.20
                 learn_view = continuing and recent_match >= 0.65 and likeness >= 0.48 and known_view < 0.88
@@ -177,7 +188,7 @@ class PlayerTracker:
         _, face, feature, pose, learn_view = matches[0]
         # Keep a few distinct views for re-entry. Build them only from a single
         # confident continuation that also resembles the original player.
-        if len(matches) == 1 and learn_view:
+        if not continuity_only and len(matches) == 1 and learn_view:
             self.views.append(feature)
         self.last_feature = feature
         self.last_position = (*face.center, face.size)
