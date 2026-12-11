@@ -1,0 +1,170 @@
+"""Keep one player selected for the lifetime of a game session."""
+
+from dataclasses import dataclass
+from math import hypot, log2
+
+import cv2
+import numpy as np
+
+from head_turn import player_pose
+
+REFERENCE_MATCH = 0.76
+RECENT_MATCH = 0.75
+MIN_REFERENCE_SIMILARITY = 0.34
+MATCH_MARGIN = 0.10
+CONTINUATION_WINDOW = 0.18
+ENROLLMENT_FRAMES = 3
+FACE_EXTENTS = (10, 152, 234, 454)  # Forehead, chin, and sides of the face mesh.
+ALIGNED_POINTS = np.float32(((12, 14), (36, 14), (24, 36)))
+
+
+def normalized(values):
+    centered = values.ravel() - values.mean()
+    length = np.linalg.norm(centered)
+    return centered / length if length > 0 else centered
+
+
+@dataclass(frozen=True)
+class Face:
+    landmarks: list
+    matrix: np.ndarray
+    x: float
+    y: float
+    width: float
+    height: float
+
+    @property
+    def center(self):
+        return self.x + self.width / 2, self.y + self.height / 2
+
+    @property
+    def size(self):
+        return (self.width * self.height) ** 0.5
+
+
+def visible_faces(result, width, height):
+    for landmarks, matrix in zip(result.face_landmarks, result.facial_transformation_matrixes):
+        points = np.array([(landmarks[i].x * width, landmarks[i].y * height) for i in FACE_EXTENTS])
+        if not np.isfinite(points).all():
+            continue
+        x, y = points.min(axis=0)
+        face_width, face_height = points.max(axis=0) - (x, y)
+        if min(face_width, face_height) >= 36:
+            yield Face(landmarks, matrix, x, y, face_width, face_height)
+
+
+class PlayerTracker:
+    def __init__(self, mirrored_camera):
+        self.hog = cv2.HOGDescriptor((48, 48), (16, 16), (8, 8), (8, 8), 9)
+        self.mirrored_camera = mirrored_camera
+        self.reference = None
+        self.enrollment = []
+        self.enrollment_at = None
+        self.last_face = None
+        self.last_feature = None
+        self.last_seen = None
+
+    def _describe(self, frame, face):
+        height, width = frame.shape[:2]
+        points = np.array(
+            [(face.landmarks[i].x * width, face.landmarks[i].y * height)
+             for i in (33, 133, 362, 263, 61, 291)],
+            dtype=np.float32,
+        )
+        if not np.isfinite(points).all():
+            return None
+        # Align the eyes and mouth before comparing texture across changes in size and tilt.
+        anchors = points.reshape(3, 2, 2).mean(axis=1)
+        if (anchors < 0).any() or (anchors >= (width, height)).any():
+            return None
+        if abs(cv2.contourArea(anchors)) < 20:
+            return None
+        transform = cv2.getAffineTransform(anchors, ALIGNED_POINTS)
+        patch = cv2.warpAffine(frame, transform, (48, 48), borderMode=cv2.BORDER_REPLICATE)
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        luminance = gray.astype(np.float32)
+        blurred = cv2.GaussianBlur(luminance, (0, 0), 3)
+        detail = (luminance - blurred)[6:40, 6:42]
+        if detail.std() < 1:
+            return None
+        # Gradient directions handle small pose changes. Local contrast and shading help
+        # separate nearby faces whose eyes and mouth have similar outlines.
+        return np.concatenate((
+            normalized(self.hog.compute(gray)) * np.sqrt(0.55),
+            normalized(detail) * np.sqrt(0.25),
+            normalized(blurred[6:40, 6:42]) * np.sqrt(0.20),
+        ))
+
+    def _enroll(self, frame, faces, timestamp):
+        height, width = frame.shape[:2]
+        best = None
+        best_score = 0
+        for face in faces:
+            x, y = face.center
+            distance = hypot(x / width - 0.5, y / height - 0.5)
+            if distance <= 0.30 and face.size >= min(width, height) * 0.12:
+                score = face.size / (1 + 3 * distance)
+                if score > best_score:
+                    best, best_score = face, score
+
+        pose = player_pose(best.matrix, self.mirrored_camera) if best else None
+        if pose is None or abs(pose.yaw) > 20 or abs(pose.pitch) > 28:
+            self.enrollment.clear()
+            return None
+        feature = self._describe(frame, best)
+        if feature is None:
+            self.enrollment.clear()
+            return None
+        if self.enrollment and (
+            timestamp - self.enrollment_at > CONTINUATION_WINDOW
+            or feature @ self.enrollment[0] < REFERENCE_MATCH
+        ):
+            self.enrollment.clear()
+        self.enrollment.append(feature)
+        self.enrollment_at = timestamp
+        if len(self.enrollment) < ENROLLMENT_FRAMES:
+            return None
+
+        reference = np.mean(self.enrollment, axis=0)
+        self.reference = reference / np.linalg.norm(reference)
+        self.enrollment.clear()
+        self.last_face, self.last_feature, self.last_seen = best, feature, timestamp
+        return pose
+
+    def _distance(self, face):
+        x, y = face.center
+        last_x, last_y = self.last_face.center
+        scale = face.size / self.last_face.size
+        return hypot(x - last_x, y - last_y) / self.last_face.size + abs(log2(scale))
+
+    def update(self, frame, result, timestamp):
+        """Return a pose only when its face matches the player enrolled at startup."""
+        height, width = frame.shape[:2]
+        faces = visible_faces(result, width, height)
+        if self.reference is None:
+            return self._enroll(frame, faces, timestamp)
+
+        matches = []
+        for face in faces:
+            pose = player_pose(face.matrix, self.mirrored_camera)
+            if pose is None:
+                continue
+            feature = self._describe(frame, face)
+            if feature is None:
+                continue
+            likeness = feature @ self.reference
+            distance = self._distance(face)
+            continuing = (
+                timestamp - self.last_seen <= CONTINUATION_WINDOW and distance < 0.40
+                and likeness >= MIN_REFERENCE_SIMILARITY and feature @ self.last_feature >= RECENT_MATCH
+            )
+            if likeness >= REFERENCE_MATCH or continuing:
+                score = likeness - min(distance, 1) * 0.15
+                matches.append((score, face, feature, pose))
+
+        matches.sort(key=lambda match: match[0], reverse=True)
+        if not matches or (len(matches) > 1 and matches[0][0] - matches[1][0] < MATCH_MARGIN):
+            return None
+        _, self.last_face, self.last_feature, pose = matches[0]
+        self.last_seen = timestamp
+        return pose

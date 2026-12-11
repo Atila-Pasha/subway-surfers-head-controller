@@ -18,7 +18,8 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from head_turn import DEFAULT_NOD_DEGREES, DEFAULT_TURN_DEGREES, HeadTurnDetector, player_pose
+from face_tracking import PlayerTracker
+from head_turn import DEFAULT_NOD_DEGREES, DEFAULT_TURN_DEGREES, HeadTurnDetector
 from chrome_input import ChromeInput, MAX_KEY_AGE
 WINDOWS = sys.platform == "win32"
 if WINDOWS:
@@ -33,13 +34,25 @@ MAX_FRAME_AGE = MAX_KEY_AGE
 LOW_LIGHT_LUT = np.rint((np.arange(256, dtype=np.float32) / 255) ** 0.65 * 255).astype(np.uint8)
 
 
-def prepare_face_image(frame):
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    # Sample brightness sparsely. Leave well-lit frames at their original contrast.
-    sample = cv2.cvtColor(rgb[::16, ::16], cv2.COLOR_RGB2GRAY)
-    if np.percentile(sample, 90) < 43:
-        return cv2.LUT(rgb, LOW_LIGHT_LUT)
-    return rgb
+def prepare_face_image(frame, contrast):
+    if contrast is None:
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    # Sample the center so a bright background has less influence on exposure correction.
+    height, width = frame.shape[:2]
+    sample = frame[height // 4:height - height // 4:16, width // 4:width - width // 4:16]
+    low, middle, high = np.percentile(cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY), (10, 50, 90))
+    strength = min(0.65, max(0.0, (85 - middle) / 85, (65 - (high - low)) / 100))
+    if not strength:
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    ycc = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+    lightness = ycc[:, :, 0]
+    if high < 55:
+        lightness = cv2.LUT(lightness, LOW_LIGHT_LUT)
+    boosted = contrast.apply(lightness)
+    ycc[:, :, 0] = cv2.addWeighted(lightness, 1 - strength, boosted, strength, 0)
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
 
 
 class LatestCamera:
@@ -219,7 +232,7 @@ def open_face_landmarker(model):
     options = tasks.FaceLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(model)),
         running_mode=tasks.RunningMode.VIDEO,
-        num_faces=1,
+        num_faces=2,
         min_face_detection_confidence=0.50,
         min_face_presence_confidence=0.50,
         min_tracking_confidence=0.50,
@@ -244,15 +257,17 @@ def run(args):
         sequence, captured, frame = camera.next(0)
         width, height, fps = camera.format
         detector = HeadTurnDetector(args.turn_degrees, args.nod_degrees, args.down_degrees)
+        tracker = PlayerTracker(args.mirrored_camera)
+        contrast = None if args.no_color_filter else cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
         exposure = f", {camera.exposure:g} ms exposure" if camera.exposure is not None else ""
         print(f"Camera: {width}x{height}, {fps:g} fps reported by the driver{exposure}.", flush=True)
         if windows:
             print("Opening the game in Chrome.", flush=True)
             keyboard = stack.enter_context(open_game(args.browser, windows))
-            print("Click the game to start. Look straight, then turn left/right or lift/lower your chin.", flush=True)
+            print("Center yourself close to the camera and look straight until Ready. Click the game to start.", flush=True)
         else:
-            print("Camera diagnostics. Look straight, then turn or nod. No keys will be sent.", flush=True)
+            print("Camera diagnostics. Center yourself close to the camera and look straight, then turn or nod.", flush=True)
 
         preview = None
         if not args.no_preview:
@@ -272,19 +287,18 @@ def run(args):
         while True:
             # Drop a frame if setup or scheduling already made it too old to act on.
             if monotonic() - captured <= MAX_FRAME_AGE:
-                rgb = prepare_face_image(frame)
+                rgb = prepare_face_image(frame, contrast)
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 result = landmarker.detect_for_video(image, int(captured * 1000))
                 frames += 1
-                matrices = result.facial_transformation_matrixes
-                faces += bool(matrices)
-                pose = player_pose(matrices[0], args.mirrored_camera) if matrices else None
+                pose = tracker.update(frame, result, captured)
                 if monotonic() - captured > MAX_FRAME_AGE:
                     late += 1
                     pose = None
+                faces += pose is not None
                 command = detector.update(pose, captured)
                 if not calibrated and detector.center is not None:
-                    print("Ready. Neutral head position set.", flush=True)
+                    print("Ready. Player locked and neutral head position set.", flush=True)
                     calibrated = True
                 if command:
                     recognized += 1
@@ -308,7 +322,7 @@ def run(args):
                 print(
                     f"{(sequence - first_sequence + 1) / (now - started):.1f} capture fps | "
                     f"{frames / (now - started):.1f} processed fps | "
-                    f"{dropped} dropped, {late} late | face in {faces}/{frames} frames | "
+                    f"{dropped} dropped, {late} late | player in {faces}/{frames} frames | "
                     f"{delivery} | read→result p50/p95 {summarize(frame_latencies)} | "
                     f"read→browser queue p50/p95 {summarize(key_latencies)}",
                     flush=True,
@@ -349,6 +363,7 @@ def main():
         "--mirrored-camera", "--mirror", action="store_true",
         help="Use if the camera already mirrors its frames",
     )
+    parser.add_argument("--no-color-filter", action="store_true", help="Use unfiltered camera frames for tracking")
     parser.add_argument("--no-preview", action="store_true", help="Disable the corner avatar")
     parser.add_argument("--browser", help="Path to a Chrome/Chromium binary")
     parser.add_argument("--diagnose", action="store_true", help="Preview and log head motions without opening the game")

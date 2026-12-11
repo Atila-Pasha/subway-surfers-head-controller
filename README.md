@@ -36,7 +36,7 @@ Both setup scripts install dependencies into a local virtual environment and dow
 
 ## Play
 
-Look straight at the camera until the avatar says **Ready**, then click inside the game.
+Sit near the camera, center your face, and look straight until the avatar says **Ready**. Then click inside the game. The controller locks onto you for that session. If you leave the frame, move back into view and look straight to resume. Restart the controller to switch players.
 
 | Head motion | Game action |
 | --- | --- |
@@ -63,9 +63,10 @@ On Windows, use `.\run.cmd --diagnose --seconds 15`. Diagnostics show the avatar
 | `--down-degrees 8.5` | Sets the roll threshold independently. The default is 8.5 degrees. |
 | `--mirrored-camera` | Corrects left and right when the webcam already mirrors its frames. |
 | `--camera 2` | Selects camera index 2. |
+| `--no-color-filter` | Uses unfiltered camera frames for face detection. |
 | `--no-preview` | Hides the avatar. |
 
-On Linux with a supported camera, the controller uses 10 ms exposure and restores the previous setting when it exits normally. It brightens dim frames before detection. If tracking is unreliable in low light, try more light or `--exposure-ms 20`. Use `--exposure-ms 0` to use the existing exposure setting on Linux. Windows uses the camera driver's exposure settings.
+On Linux with a supported camera, the controller uses 10 ms exposure and restores the previous setting when it exits normally. The detection filter boosts brightness and local contrast in dim or low-contrast frames. If tracking is unreliable in low light, try more light or `--exposure-ms 20`. Use `--exposure-ms 0` to use the existing exposure setting on Linux. Windows uses the camera driver's exposure settings.
 
 ## How it works
 
