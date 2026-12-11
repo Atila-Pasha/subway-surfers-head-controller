@@ -259,7 +259,7 @@ def run(args):
         budget = InferenceBudget(started)
         next_memory_check = started
         first_sequence = sequence
-        frames = dropped = paced = unchanged = late = faces = recognized = sent = 0
+        frames = dropped = paced = late = faces = recognized = sent = 0
         calibrated = False
         frame_latencies, key_latencies = deque(maxlen=300), deque(maxlen=300)
 
@@ -272,9 +272,6 @@ def run(args):
             elif not has_budget:
                 dropped += 1
                 paced += 1
-            elif not detector.needs_center and face_detector.unchanged(frame, captured):
-                dropped += 1
-                unchanged += 1
             else:
                 pose = face_detector.update(frame, captured)
                 frames += 1
@@ -298,8 +295,8 @@ def run(args):
                         print(f"{command} (yaw {angle.yaw:+.1f}°, pitch {angle.pitch:+.1f}°)", flush=True)
                 frame_latencies.append((monotonic() - captured) * 1000)
                 if preview:
-                    ready = not detector.needs_center
-                    preview.update(detector.pose, pose is not None or ready, ready, detector.direction)
+                    preview_pose = detector.pose
+                    preview.update(preview_pose, preview_pose is not None, not detector.needs_center, detector.direction)
 
             now = monotonic()
             finished = args.seconds is not None and now - started >= args.seconds
@@ -308,7 +305,7 @@ def run(args):
                 print(
                     f"{(sequence - first_sequence + 1) / (now - started):.1f} capture fps | "
                     f"{frames / (now - started):.1f} processed fps | "
-                    f"{dropped} dropped ({paced} paced, {unchanged} unchanged), {late} late | "
+                    f"{dropped} dropped ({paced} paced), {late} late | "
                     f"player in {faces}/{frames} frames | {delivery} | read→result p50/p95 {summarize(frame_latencies)} | "
                     f"read→browser queue p50/p95 {summarize(key_latencies)}",
                     flush=True,

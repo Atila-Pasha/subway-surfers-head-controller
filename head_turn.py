@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from math import atan2, degrees, hypot, isfinite
 from statistics import median
 
-DEFAULT_TURN_DEGREES = 13.0
+DEFAULT_TURN_DEGREES = 10.0
 DEFAULT_NOD_DEGREES = 11.0
 DOWN_THRESHOLD_RATIO = 8.5 / DEFAULT_NOD_DEGREES
-TRACKING_LOSS_SECONDS = 0.50
+TRACKING_LOSS_SECONDS = 0.24
 HORIZONTAL = ("Left", "Right")
 VERTICAL = ("Down", "Up")
 
@@ -83,6 +83,12 @@ class AxisGate:
         self.peak = sign * angle
         self.return_point = None
 
+    def resume(self, angle: float) -> None:
+        self.reset()
+        sign = 1 if angle >= 0 else -1
+        if abs(angle) >= self.threshold(sign):
+            self.hold(sign, angle)
+
 
 class HeadTurnDetector:
     def __init__(
@@ -98,8 +104,11 @@ class HeadTurnDetector:
         self.calibration: deque[tuple[float, HeadPose]] = deque()
         self.filtered: HeadPose | None = None
         self.previous: tuple[float, HeadPose] | None = None
-        self.needs_center = True
         self.direction: str | None = None
+
+    @property
+    def needs_center(self) -> bool:
+        return self.center is None
 
     @property
     def pose(self) -> HeadPose | None:
@@ -128,7 +137,6 @@ class HeadTurnDetector:
             if max(max(yaw) - min(yaw), max(pitch) - min(pitch)) <= 7:
                 self.center = HeadPose(median(yaw), median(pitch), median(item.roll for _, item in self.calibration))
                 self.filtered = self.center
-                self.needs_center = False
             self.calibration.popleft()
 
     def update(self, pose: HeadPose | None, now: float) -> str | None:
@@ -137,9 +145,6 @@ class HeadTurnDetector:
             self.calibration.clear()
             self.filtered = None
             self.direction = None
-            self.horizontal.reset()
-            self.vertical.reset()
-            self.needs_center = True
         if pose is None:
             self.calibration.clear()
             return None
@@ -163,17 +168,15 @@ class HeadTurnDetector:
         )
         relative = self.pose
         yaw, pitch = relative.yaw, relative.pitch
-        yaw_step = self.filtered.yaw - before.yaw if before else 0.0
-        pitch_step = self.filtered.pitch - before.pitch if before else 0.0
-
-        if self.needs_center:
-            if (
-                abs(yaw) <= self.horizontal.threshold(1) * 0.5
-                and abs(pitch) <= self.vertical.threshold(1 if pitch > 0 else -1) * 0.5
-            ):
-                self.needs_center = False
+        if before is None:
+            # Use the first recovered pose as a starting point for each axis.
+            # A turn already in progress shouldn't send a key on re-entry.
+            self.horizontal.resume(yaw)
+            self.vertical.resume(pitch)
             return None
 
+        yaw_step = self.filtered.yaw - before.yaw
+        pitch_step = self.filtered.pitch - before.pitch
         h = self.horizontal.candidate(yaw, yaw_step)
         v = self.vertical.candidate(pitch, pitch_step)
         h_motion = abs(yaw_step) / self.horizontal.positive_threshold

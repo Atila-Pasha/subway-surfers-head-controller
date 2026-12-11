@@ -36,7 +36,7 @@ Both setup scripts install dependencies into a local virtual environment and dow
 
 ## Play
 
-Sit near the camera, center your face, and look straight until the avatar says **Ready**. Then click inside the game. The controller locks onto you for that session. If you leave the frame, move back into view and look straight to resume. Restart the controller to switch players.
+Sit near the camera, center your face, and look straight until the avatar says **Ready**. Then click inside the game. The controller locks onto you and saves your neutral head position for that session. If you leave the frame, move back into view to resume. Restart the controller to switch players.
 
 | Head motion | Game action |
 | --- | --- |
@@ -58,7 +58,7 @@ On Windows, use `.\run.cmd --diagnose --seconds 15`. Diagnostics show the avatar
 | Option | What it does |
 | --- | --- |
 | `--stats` | Shows capture and processing rates, recognized and queued commands, and processing latency. |
-| `--turn-degrees 13` | Sets the left and right turn threshold. The default is 13 degrees. |
+| `--turn-degrees 10` | Sets the left and right turn threshold. The default is 10 degrees. |
 | `--nod-degrees 11` | Sets the jump threshold and scales the roll threshold. The default is 11 degrees. |
 | `--down-degrees 8.5` | Sets the roll threshold independently. The default is 8.5 degrees. |
 | `--mirrored-camera` | Corrects left and right when the webcam already mirrors its frames. |
@@ -74,9 +74,9 @@ The controller runs MediaPipe face tracking locally and processes the newest ava
 
 The reported latency covers the time between OpenCV returning a frame and either pose recognition or queueing a key for Chrome. Camera exposure and game rendering are outside that measurement.
 
-MediaPipe tracks the locked player in single-face video mode between full-frame searches. The controller checks that the tracked face matches the player and searches for up to two faces whenever tracking is uncertain. When a face disappears, it can retry with a border around the camera image to help recover a face near the edge.
+MediaPipe tracks up to two visible faces in the same video stream. The controller checks that the tracked face matches the player. When a face disappears, it can retry with a border around the camera image to help recover a face near the edge.
 
-`--stats` counts frames skipped to leave processing time for the game as `paced` and frames with very little motion as `unchanged`. Late results still update head tracking, while only fresh results can send game input. After ten minutes, the controller can ask its dedicated Chrome window to release reclaimable memory once the game has been out of focus for at least five seconds. The game page stays open at its current state.
+`--stats` counts frames skipped to leave processing time for the game as `paced`. Late results still update head tracking, while only fresh results can send game input. After ten minutes, the controller can ask its dedicated Chrome window to release reclaimable memory once the game has been out of focus for at least five seconds. The game page stays open at its current state.
 
 The game opens in a dedicated local browser profile. Close an earlier controller and game window before restarting. Use `--browser` with the path to a browser executable to select a custom installation. The game window uses the shell's HTTPS proxy when configured without credentials.
 
