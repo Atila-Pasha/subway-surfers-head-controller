@@ -1,5 +1,6 @@
 """Keep one player selected for the lifetime of a game session."""
 
+from collections import deque
 from dataclasses import dataclass
 from math import hypot, log2
 
@@ -9,10 +10,10 @@ import numpy as np
 from head_turn import player_pose
 
 REFERENCE_MATCH = 0.76
-RECENT_MATCH = 0.75
+RECENT_MATCH = 0.55
 MIN_REFERENCE_SIMILARITY = 0.34
 MATCH_MARGIN = 0.10
-CONTINUATION_WINDOW = 0.18
+CONTINUATION_WINDOW = 0.24
 ENROLLMENT_FRAMES = 3
 FACE_EXTENTS = (10, 152, 234, 454)  # Forehead, chin, and sides of the face mesh.
 ALIGNED_POINTS = np.float32(((12, 14), (36, 14), (24, 36)))
@@ -58,6 +59,7 @@ class PlayerTracker:
         self.hog = cv2.HOGDescriptor((48, 48), (16, 16), (8, 8), (8, 8), 9)
         self.mirrored_camera = mirrored_camera
         self.reference = None
+        self.views = deque(maxlen=8)
         self.enrollment = []
         self.enrollment_at = None
         self.last_position = None
@@ -154,19 +156,30 @@ class PlayerTracker:
             if feature is None:
                 continue
             likeness = feature @ self.reference
+            view_match = max((feature @ view for view in self.views), default=0.0)
+            known_view = max(likeness, view_match)
+            recent_match = feature @ self.last_feature
             distance = self._distance(face)
+            # A different angle can look unlike the first frame even while the player
+            # moves smoothly. Use the previous view only while position and time agree.
             continuing = (
                 timestamp - self.last_seen <= CONTINUATION_WINDOW and distance < 0.40
-                and likeness >= MIN_REFERENCE_SIMILARITY and feature @ self.last_feature >= RECENT_MATCH
+                and likeness >= MIN_REFERENCE_SIMILARITY and recent_match >= RECENT_MATCH
             )
-            if likeness >= REFERENCE_MATCH or continuing:
-                score = likeness - min(distance, 1) * 0.15
-                matches.append((score, face, feature, pose))
+            if known_view >= REFERENCE_MATCH or continuing:
+                score = max(known_view, recent_match if continuing else 0.0) - min(distance, 1) * 0.20
+                learn_view = continuing and recent_match >= 0.65 and likeness >= 0.48 and known_view < 0.88
+                matches.append((score, face, feature, pose, learn_view))
 
         matches.sort(key=lambda match: match[0], reverse=True)
         if not matches or (len(matches) > 1 and matches[0][0] - matches[1][0] < MATCH_MARGIN):
             return None
-        _, face, self.last_feature, pose = matches[0]
+        _, face, feature, pose, learn_view = matches[0]
+        # Keep a few distinct views for re-entry. Build them only from a single
+        # confident continuation that also resembles the original player.
+        if len(matches) == 1 and learn_view:
+            self.views.append(feature)
+        self.last_feature = feature
         self.last_position = (*face.center, face.size)
         self.last_seen = timestamp
         return pose
