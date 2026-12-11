@@ -20,7 +20,7 @@ import numpy as np
 
 from face_tracking import PlayerTracker
 from head_turn import DEFAULT_NOD_DEGREES, DEFAULT_TURN_DEGREES, HeadTurnDetector
-from chrome_input import ChromeInput, MAX_KEY_AGE
+from chrome_input import ChromeInput, MAX_KEY_AGE, MEMORY_CHECK_INTERVAL
 WINDOWS = sys.platform == "win32"
 if WINDOWS:
     from win32_windows import Win32Windows as GameWindows
@@ -32,6 +32,27 @@ PROJECT = Path(__file__).resolve().parent
 GAME_URL = "https://poki.com/en/g/subway-surfers"
 MAX_FRAME_AGE = MAX_KEY_AGE
 LOW_LIGHT_LUT = np.rint((np.arange(256, dtype=np.float32) / 255) ** 0.65 * 255).astype(np.uint8)
+INFERENCE_DUTY_LIMIT = 0.82
+
+
+class InferenceBudget:
+    """Leave time for Chrome and capture when detection runs continuously."""
+
+    def __init__(self, now):
+        self.available = MAX_FRAME_AGE
+        self.updated = now
+        self.estimated_cost = 0.0
+
+    def can_process(self, now, captured):
+        self.available = min(MAX_FRAME_AGE, self.available + (now - self.updated) * INFERENCE_DUTY_LIMIT)
+        self.updated = now
+        # If the machine is very slow, still sample fresh frames to detect recovery.
+        age_limit = MAX_FRAME_AGE - min(self.estimated_cost, MAX_FRAME_AGE * 0.8)
+        return self.available >= 0 and now - captured <= age_limit
+
+    def charge(self, duration):
+        self.available -= duration
+        self.estimated_cost += (duration - self.estimated_cost) * 0.15
 
 
 def prepare_face_image(frame, contrast):
@@ -279,20 +300,32 @@ def run(args):
             stack.callback(preview.close)
 
         started = last_report = monotonic()
+        budget = InferenceBudget(started)
+        next_memory_check = started
         first_sequence = sequence
-        frames = dropped = late = faces = recognized = sent = 0
+        frames = dropped = paced = late = faces = recognized = sent = 0
         calibrated = False
         frame_latencies, key_latencies = deque(maxlen=300), deque(maxlen=300)
 
         while True:
+            processing_started = monotonic()
+            has_budget = budget.can_process(processing_started, captured)
             # Drop a frame if setup or scheduling already made it too old to act on.
-            if monotonic() - captured <= MAX_FRAME_AGE:
-                rgb = prepare_face_image(frame, contrast)
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            if processing_started - captured > MAX_FRAME_AGE:
+                dropped += 1
+                detector.update(None, captured)
+            elif not has_budget:
+                dropped += 1
+                paced += 1
+            else:
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=prepare_face_image(frame, contrast))
                 result = landmarker.detect_for_video(image, int(captured * 1000))
                 frames += 1
                 pose = tracker.update(frame, result, captured)
-                if monotonic() - captured > MAX_FRAME_AGE:
+                del image, result
+                processed = monotonic()
+                budget.charge(processed - processing_started)
+                if processed - captured > MAX_FRAME_AGE:
                     late += 1
                     pose = None
                 faces += pose is not None
@@ -311,9 +344,6 @@ def run(args):
                 frame_latencies.append((monotonic() - captured) * 1000)
                 if preview:
                     preview.update(detector.pose, pose is not None, not detector.needs_center, detector.direction)
-            else:
-                dropped += 1
-                detector.update(None, captured)
 
             now = monotonic()
             finished = args.seconds is not None and now - started >= args.seconds
@@ -322,7 +352,7 @@ def run(args):
                 print(
                     f"{(sequence - first_sequence + 1) / (now - started):.1f} capture fps | "
                     f"{frames / (now - started):.1f} processed fps | "
-                    f"{dropped} dropped, {late} late | player in {faces}/{frames} frames | "
+                    f"{dropped} dropped ({paced} paced), {late} late | player in {faces}/{frames} frames | "
                     f"{delivery} | read→result p50/p95 {summarize(frame_latencies)} | "
                     f"read→browser queue p50/p95 {summarize(key_latencies)}",
                     flush=True,
@@ -332,6 +362,9 @@ def run(args):
                 break
             if keyboard and keyboard.failure:
                 raise RuntimeError(keyboard.failure)
+            if keyboard and now >= next_memory_check:
+                keyboard.maintain_memory(now)
+                next_memory_check = now + MEMORY_CHECK_INTERVAL
             next_sequence, captured, frame = camera.next(sequence)
             dropped += next_sequence - sequence - 1
             sequence = next_sequence

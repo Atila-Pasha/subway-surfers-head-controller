@@ -15,6 +15,8 @@ KEYS = {"Left": ("ArrowLeft", 37), "Up": ("ArrowUp", 38),
         "Right": ("ArrowRight", 39), "Down": ("ArrowDown", 40)}
 KEY_HOLD = 0.034
 MAX_KEY_AGE = 0.075
+MEMORY_TRIM_INTERVAL = 600
+MEMORY_CHECK_INTERVAL = 5
 
 
 def start_linux_browser(command):
@@ -56,6 +58,10 @@ class ChromeInput(AbstractContextManager):
         self.failure = None
         self.next_id = 0
         self.buffer = bytearray()
+        self.next_memory_trim = monotonic() + MEMORY_TRIM_INTERVAL
+        self.memory_trim_id = None
+        self.memory_trim_pending = False
+        self.memory_idle_since = None
         command = [*command, "--remote-debugging-pipe"]
         self.process = None
         if sys.platform == "win32":
@@ -151,6 +157,12 @@ class ChromeInput(AbstractContextManager):
                     if params.get("sessionId") == self.session:
                         self._fail("The game tab was closed.")
                         return
+                if self.memory_trim_id is not None and message.get("id") == self.memory_trim_id:
+                    if message.get("error"):
+                        with self.condition:
+                            # Some Chromium builds do not expose the maintenance command.
+                            self.next_memory_trim = float("inf")
+                    continue
                 if message.get("id") and message.get("error"):
                     self._fail(f"Chrome rejected a key event: {message['error']['message']}")
                     return
@@ -164,9 +176,27 @@ class ChromeInput(AbstractContextManager):
         with self.condition:
             if self.failure or self.closing or not self.game_page_active:
                 return False
+            self.memory_idle_since = None
+            self.memory_trim_pending = False
             self.pending.append((command, now if captured is None else captured))
             self.condition.notify()
         return True
+
+    def maintain_memory(self, now):
+        if now < self.next_memory_trim:
+            return
+        focused = self.windows.focused()
+        with self.condition:
+            if self.closing or self.failure or now < self.next_memory_trim:
+                return
+            if focused or not self.game_page_active:
+                self.memory_idle_since = None
+                self.memory_trim_pending = False
+            elif self.memory_idle_since is None:
+                self.memory_idle_since = now
+            elif now - self.memory_idle_since >= MEMORY_CHECK_INTERVAL:
+                self.memory_trim_pending = True
+                self.condition.notify()
 
     def _key(self, command, event_type):
         key, code = KEYS[command]
@@ -179,6 +209,7 @@ class ChromeInput(AbstractContextManager):
     def _dispatch(self):
         try:
             while True:
+                trim_memory = False
                 with self.condition:
                     # A queued press never waits for a different key's release.
                     if self.failure:
@@ -191,6 +222,13 @@ class ChromeInput(AbstractContextManager):
                         pending = None
                     elif self.pending:
                         pending = self.pending.popleft()
+                    elif self.memory_trim_pending and not self.held and not due:
+                        self.memory_trim_pending = False
+                        self.memory_idle_since = None
+                        self.next_memory_trim = now + MEMORY_TRIM_INTERVAL
+                        self.memory_trim_id = self.next_id + 1
+                        trim_memory = True
+                        pending = None
                     elif not due:
                         timeout = min(self.held.values()) - now if self.held else None
                         self.condition.wait(timeout)
@@ -200,6 +238,8 @@ class ChromeInput(AbstractContextManager):
 
                 for key in due:
                     self._key(key, "keyUp")
+                if trim_memory:
+                    self._send("Memory.simulatePressureNotification", {"level": "moderate"})
                 if self.closing and pending is None:
                     return
                 if pending is None:

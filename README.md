@@ -74,6 +74,8 @@ The controller runs MediaPipe face tracking locally and processes the newest ava
 
 The reported latency covers the time between OpenCV returning a frame and either pose recognition or queueing a key for Chrome. Camera exposure and game rendering are outside that measurement.
 
+When face detection starts using most of the available time, the controller skips some camera frames to leave processing time for the game. It also skips frames unlikely to finish before their input deadline. `--stats` includes these skips in the `paced` count. After ten minutes, the controller can ask its dedicated Chrome window to release reclaimable memory once the game has been out of focus for at least five seconds. The game page stays open at its current state.
+
 The game opens in a dedicated local browser profile. Close an earlier controller and game window before restarting. Use `--browser` with the path to a browser executable to select a custom installation. The game window uses the shell's HTTPS proxy when configured without credentials.
 
 [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) provides face pose data. Subway Surfers is developed by SYBO.

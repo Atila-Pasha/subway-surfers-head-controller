@@ -60,7 +60,7 @@ class PlayerTracker:
         self.reference = None
         self.enrollment = []
         self.enrollment_at = None
-        self.last_face = None
+        self.last_position = None
         self.last_feature = None
         self.last_seen = None
 
@@ -128,14 +128,15 @@ class PlayerTracker:
         reference = np.mean(self.enrollment, axis=0)
         self.reference = reference / np.linalg.norm(reference)
         self.enrollment.clear()
-        self.last_face, self.last_feature, self.last_seen = best, feature, timestamp
+        self.last_position = (*best.center, best.size)
+        self.last_feature, self.last_seen = feature, timestamp
         return pose
 
     def _distance(self, face):
         x, y = face.center
-        last_x, last_y = self.last_face.center
-        scale = face.size / self.last_face.size
-        return hypot(x - last_x, y - last_y) / self.last_face.size + abs(log2(scale))
+        last_x, last_y, last_size = self.last_position
+        scale = face.size / last_size
+        return hypot(x - last_x, y - last_y) / last_size + abs(log2(scale))
 
     def update(self, frame, result, timestamp):
         """Return a pose only when its face matches the player enrolled at startup."""
@@ -165,6 +166,7 @@ class PlayerTracker:
         matches.sort(key=lambda match: match[0], reverse=True)
         if not matches or (len(matches) > 1 and matches[0][0] - matches[1][0] < MATCH_MARGIN):
             return None
-        _, self.last_face, self.last_feature, pose = matches[0]
+        _, face, self.last_feature, pose = matches[0]
+        self.last_position = (*face.center, face.size)
         self.last_seen = timestamp
         return pose
